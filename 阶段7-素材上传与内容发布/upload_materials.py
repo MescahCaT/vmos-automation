@@ -27,6 +27,7 @@ from setup_proxy import ProxySetup
 ALLOWED_EXTENSIONS = {".mp4", ".png", ".jpg", ".jpeg"}
 DEFAULT_DESTINATION = "/sdcard/DCIM/Codex/"
 DEVICE_NAME = re.compile(r"[A-Za-z0-9_.-]{3,}")
+ARCHIVE_LOCK = threading.Lock()
 
 
 def live_name_candidates(name, live_names):
@@ -43,10 +44,10 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
-def eligible_files(folder):
+def eligible_files(folder, extensions=ALLOWED_EXTENSIONS):
     return sorted((path.resolve() for path in folder.iterdir()
                    if path.is_file() and not path.is_symlink()
-                   and path.suffix.lower() in ALLOWED_EXTENSIONS), key=lambda path: path.name.casefold())
+                   and path.suffix.lower() in extensions), key=lambda path: path.name.casefold())
 
 
 def checked_asset(path, asset_id, device, task_line=None, hashes=None):
@@ -85,13 +86,13 @@ def parse_device_list(path, live_names):
     return names
 
 
-def plan_pool_uploads(folder, names, count):
+def plan_pool_uploads(folder, names, count, *, extensions=ALLOWED_EXTENSIONS, excluded=()):
     if type(count) is not int or count < 1:
         raise ValueError("每台云机的素材数量必须是正整数")
     folder = folder.resolve(strict=True)
     if not folder.is_dir():
         raise ValueError(f"素材源路径不是文件夹：{folder}")
-    files = eligible_files(folder)
+    files = [path for path in eligible_files(folder, extensions) if path not in excluded]
     needed = len(names) * count
     if len(files) < needed:
         raise ValueError(f"素材不足：{len(files)} 个可用文件，{len(names)} 台云机各需 {count} 个，共需 {needed} 个")
@@ -215,23 +216,66 @@ def upload_file(curl, control_base, asset, destination, timeout):
         return {"success": False, "status": "unconfirmed", "error": type(error).__name__}
 
 
+def remote_files(session, control_base, destination):
+    try:
+        response = session.get(control_base.rstrip("/") + "/file/list",
+                               params={"path": destination, "show_hidden": "true"},
+                               timeout=10, allow_redirects=False)
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+    except (requests.RequestException, ValueError):
+        return None
+    data = payload.get("data") if isinstance(payload, dict) and str(payload.get("code")) == "200" else None
+    if not isinstance(data, dict) or data.get("path") not in (destination, destination.rstrip("/")):
+        return None
+    files = data.get("files")
+    if (isinstance(files, list) and data.get("count") == len(files)
+            and all(isinstance(item, dict) and isinstance(item.get("name"), str) for item in files)):
+        return files
+    return None
+
+
+def upload_with_readback(session, curl, control_base, asset, destination, timeout):
+    filename = asset["path"].name
+    before = remote_files(session, control_base, destination)
+    result = upload_file(curl, control_base, asset, destination, timeout)
+    if (result["status"] != "unconfirmed" or before is None
+            or any(item["name"].casefold() == filename.casefold() for item in before)):
+        return result
+
+    after = remote_files(session, control_base, destination)
+    matches = [item for item in after or [] if item["name"] == filename]
+    expected_path = destination + filename
+    if (len(matches) == 1 and matches[0].get("absolute_path") == expected_path
+            and matches[0].get("is_file") is True and type(matches[0].get("size")) is int
+            and matches[0]["size"] == asset["size_bytes"]):
+        return {"success": True, "status": "uploaded", "remote_path": expected_path,
+                "remote_size": matches[0]["size"], "confirmation": "file_list",
+                "import_warning": result["error"]}
+    return result
+
+
 def archive_file(path):
     if path.parent.name == "已上传":
         return {"success": True, "path": str(path), "already_archived": True}
     directory = path.parent / "已上传"
-    directory.mkdir(exist_ok=True)
-    target = directory / path.name
-    index = 1
-    while target.exists():
-        target = directory / f"{path.stem} ({index}){path.suffix}"
-        index += 1
-    shutil.move(str(path), str(target))
+    with ARCHIVE_LOCK:
+        directory.mkdir(exist_ok=True)
+        target = directory / path.name
+        index = 1
+        while target.exists():
+            target = directory / f"{path.stem} ({index}){path.suffix}"
+            index += 1
+        shutil.move(str(path), str(target))
     return {"success": True, "path": str(target), "already_archived": False}
 
 
-def resolve_instances(host, names):
-    setup = ProxySetup(host)
-    instances = setup.device.list_instances()
+def resolve_instances(host, names, *, instances=None):
+    if instances is None:
+        setup = ProxySetup(host)
+        with setup.session:
+            instances = setup.device.list_instances()
     selected = {}
     for name in names:
         matches = [item for item in instances.values()
@@ -257,7 +301,7 @@ def resolve_instances(host, names):
     return selected
 
 
-def upload_device(host, curl, name, target, assets, destination, timeout, report_path):
+def upload_device(host, curl, name, target, assets, destination, timeout, report_path, *, manage_state=True):
     db_id, original_state = target["db_id"], target["state"]
     setup = ProxySetup(host, output_dir=report_path.parent)
     setup.log = lambda message: print(f"{name}：{message}", flush=True)
@@ -281,8 +325,10 @@ def upload_device(host, curl, name, target, assets, destination, timeout, report
                 raise ValueError("云机名称与实例ID未唯一对应")
             return matches[0]
 
-        check_identity()
-        if start_requested:
+        instance = check_identity()
+        if not manage_state and (instance.get("state") or instance.get("status")) != "running":
+            raise ValueError("云机未运行，未上传素材")
+        if manage_state and start_requested:
             try:
                 response = setup.device.post_action("run", [db_id])
                 report["start_response_code"] = response.get("code")
@@ -296,10 +342,11 @@ def upload_device(host, curl, name, target, assets, destination, timeout, report
                 return instance
 
             poll_readback(check_running, setup.log, "启动状态回查", timeout=120, interval=2)
-        if setup.device.wait_ready([db_id], timeout=120) != [db_id]:
-            raise ValueError("云机ROM未就绪")
-        setup.wait_android_ready(db_id, wait_time=120)
-        check_identity()
+        if manage_state:
+            if setup.device.wait_ready([db_id], timeout=120) != [db_id]:
+                raise ValueError("云机ROM未就绪")
+            setup.wait_android_ready(db_id, wait_time=120)
+            check_identity()
         control_base = setup.control_base(db_id)
         for index, asset in enumerate(assets):
             stat = asset["path"].stat()
@@ -308,7 +355,7 @@ def upload_device(host, curl, name, target, assets, destination, timeout, report
                 result = {"success": False, "status": "failed", "error": "上传前素材内容已变化"}
             else:
                 print(f"上传素材：{name} / {asset['path'].name}", flush=True)
-                result = upload_file(curl, control_base, asset, destination, timeout)
+                result = upload_with_readback(setup.session, curl, control_base, asset, destination, timeout)
             report["uploads"][index].update(result)
             save_json(report_path, report)
     except Exception as error:
@@ -318,7 +365,9 @@ def upload_device(host, curl, name, target, assets, destination, timeout, report
                 entry.update(status="not_started", error=report["error"])
     finally:
         try:
-            if original_state == "stopped":
+            if not manage_state:
+                report["state_restored"] = None
+            elif original_state == "stopped":
                 report["restore_state"] = setup.device.restore_stopped([db_id], timeout=120)
                 report["final_state"] = report["restore_state"].get("states", {}).get(db_id, "unknown")
                 report["state_restored"] = (report["restore_state"].get("success") is True
@@ -332,8 +381,9 @@ def upload_device(host, curl, name, target, assets, destination, timeout, report
         except Exception as error:
             report["restore_error"] = str(error) if isinstance(error, ValueError) else type(error).__name__
             report["state_restored"] = False
-        report["success"] = (report["state_restored"] is True
+        report["success"] = ("error" not in report and (not manage_state or report["state_restored"] is True)
                              and all(item["success"] for item in report["uploads"]))
+        setup.session.close()
         save_json(report_path, report)
     return report
 

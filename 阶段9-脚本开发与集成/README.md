@@ -351,3 +351,28 @@ if __name__ == '__main__':
 - `requirements.txt` - 依赖列表
 - `config.yaml` - 配置文件模板
 - `README.md` - 开发文档
+
+## 任务异常监控
+
+在项目根目录打开一个 PowerShell 窗口，运行：
+
+```powershell
+python -X utf8 ".\阶段9-脚本开发与集成\agent_bridge.py" watch --idle-timeout 120
+```
+
+发布脚本接入后，每次执行为每台云机分配唯一任务 ID。开始执行时调用 `start ID --stage STAGE`，确认取得实际进展时调用 `progress ID --stage STAGE`，结束时调用 `finish ID` 或 `fail ID --reason ERROR_CODE`。使用同一脚本和同一 SQLite 数据库。也可用 `open_queue` 和 `record` 在 Python 中直接登记。阶段和错误码用短标识符。`start`、`progress` 和 `fail` 支持 `--summary` 和 `--evidence`。最多 400 字的脱敏摘要可发给模型，截图或日志路径留在本地供人工查看。
+
+监控发现明确失败或连续 120 秒无进展时记录异常。以上命令只在本地记录。需要自动分析时，先配置环境变量 `DEEPSEEK_API_KEY`，再给监控命令加 `--deepseek --max-calls 5`。默认模型为 `deepseek-flash`，可用 `--model` 指定。也可将 `--agent-command` 放在参数末尾，后跟可执行程序及其参数。程序从 UTF-8 标准输入读提示，向标准输出返回包含 `可能原因` 和 `排查建议` 的 JSON 对象。
+
+运行同一脚本的 `events` 命令查看记录。默认数据库为 `数据/agent_events.sqlite3`。同一次停滞或失败最多派发一次，任务取得新进展后可记录下一次停滞。每个监控进程默认最多发出 5 次模型请求，达到上限后仍记录异常。请求中断或失败时保留现场供复核。模型只写诊断建议，云机操作和发布结果由业务流程负责。
+
+接入发布脚本前，可用独立数据库模拟一次失败，检查异常是否入库：
+
+```powershell
+$bridge = '.\阶段9-脚本开发与集成\agent_bridge.py'
+$demoDb = Join-Path $env:TEMP ("agent-bridge-" + [guid]::NewGuid() + ".sqlite3")
+python -X utf8 $bridge --db $demoDb start demo-1 --stage network_check
+python -X utf8 $bridge --db $demoDb fail demo-1 --reason network_unavailable
+python -X utf8 $bridge --db $demoDb watch --once
+python -X utf8 $bridge --db $demoDb events
+```

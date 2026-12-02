@@ -4,12 +4,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import upload_materials
 from upload_materials import (archive_file, load_live_names, parse_device_list, parse_task_list,
-                               plan_pool_uploads, resolve_config_paths, resolve_instances, upload_file)
+                               plan_pool_uploads, resolve_config_paths, resolve_instances, upload_file,
+                               upload_with_readback)
 
 
 class UploadMaterialsTests(unittest.TestCase):
@@ -143,6 +144,37 @@ class UploadMaterialsTests(unittest.TestCase):
                                      "/sdcard/DCIM/Codex/", 10)
             self.assertFalse(result["success"])
             self.assertEqual(result["status"], "unconfirmed")
+
+    def test_uncertain_import_confirms_only_new_matching_file(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "clip.mp4"
+            path.write_bytes(b"data")
+            asset = {"path": path, "size_bytes": 4, "mime_type": "video/mp4"}
+            destination = "/sdcard/DCIM/Codex/"
+            remote = {"name": path.name, "absolute_path": destination + path.name,
+                      "is_file": True, "size": 4}
+
+            def file_list(files):
+                return Mock(status_code=200, json=Mock(return_value={"code": 200, "data": {
+                    "path": destination, "count": len(files), "files": files}}))
+
+            for label, before, after, success in (
+                    ("new file", [], [remote], True),
+                    ("old file", [remote], [remote], False),
+                    ("different size", [], [dict(remote, size=5)], False)):
+                with self.subTest(label=label):
+                    session = Mock()
+                    session.get.side_effect = [file_list(before), file_list(after)]
+                    failure = subprocess.CompletedProcess([], 8, stdout=b"", stderr=b"")
+                    with patch.object(upload_materials.subprocess, "run", return_value=failure) as request:
+                        result = upload_with_readback(session, "curl.exe", "http://127.0.0.1/api",
+                                                      asset, destination, 10)
+                    request.assert_called_once()
+                    self.assertIs(result["success"], success)
+                    self.assertEqual(result.get("confirmation"), "file_list" if success else None)
+                    self.assertEqual(session.get.call_count, 1 if before else 2)
+                    self.assertEqual(session.get.call_args.kwargs["params"],
+                                     {"path": destination, "show_hidden": "true"})
 
 
 if __name__ == "__main__":

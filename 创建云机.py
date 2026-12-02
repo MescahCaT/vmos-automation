@@ -51,13 +51,16 @@ def proxy_group_from_name(name):
 
 
 def select_live_devices(instances, requested_names=None):
+    requested_keys = None if requested_names is None else {name.casefold() for name in requested_names}
     by_name = {}
     for instance in instances:
         name = device_name(instance)
         if isinstance(name, str) and name:
+            key = name.casefold()
+            if requested_keys is not None and key not in requested_keys:
+                continue
             if not re.fullmatch(r"[A-Za-z0-9_.-]{3,}", name):
                 raise ValueError(f"主机实时列表中的云机名称格式无效：{name}")
-            key = name.casefold()
             if key in by_name:
                 raise ValueError(f"主机实时列表存在重复云机名称：{name}")
             by_name[key] = (name, instance)
@@ -65,7 +68,7 @@ def select_live_devices(instances, requested_names=None):
         if not by_name:
             raise ValueError("主机实时列表中没有可操作的云机")
         return [(name, instance) for name, instance in by_name.values()]
-    if len({name.casefold() for name in requested_names}) != len(requested_names):
+    if len(requested_keys) != len(requested_names):
         raise ValueError("指定的云机名称重复")
     missing = [name for name in requested_names if name.casefold() not in by_name]
     if missing:
@@ -76,16 +79,19 @@ def select_live_devices(instances, requested_names=None):
     return [by_name[name.casefold()] for name in requested_names]
 
 
-def save_live_inventory(host_ip, instances):
+def build_live_inventory(host_ip, instances, timestamp):
     devices = []
     for instance in instances:
         name = device_name(instance)
         if isinstance(name, str) and name:
             devices.append({"user_name": name, "db_id": instance["db_id"],
                             "state": instance.get("state") or instance.get("status")})
+    return {"host_ip": host_ip, "updated_at": timestamp, "devices": devices}
+
+
+def save_live_inventory(host_ip, instances):
     path = ROOT / "数据" / host_ip / "device_inventory.json"
-    save_json(path, {"host_ip": host_ip, "updated_at": datetime.now().astimezone().isoformat(),
-                     "devices": devices})
+    save_json(path, build_live_inventory(host_ip, instances, datetime.now().astimezone().isoformat()))
     return path
 
 
@@ -103,7 +109,7 @@ def runtime_bindings(names, bindings_path=None):
 
 
 def load_resources(config, names, bindings_path, operation="initialize", main_path=None, proxy_path=None,
-                   bindings_override=None):
+                   bindings_override=None, with_region=False):
     main = read_json(main_path or ROOT / "配置文件" / "config.json")
     if main["vmos"]["host_ip"] != config["host_ip"] or main["vmos"]["port"] != 18182:
         raise ValueError("创建清单与主配置中的 VMOS 地址或端口不一致")
@@ -123,7 +129,7 @@ def load_resources(config, names, bindings_path, operation="initialize", main_pa
     for proxy in selected.values():
         if operation in ("initialize", "proxy", "configure", "initialize_existing"):
             proxy_body(proxy)
-        if operation != "proxy":
+        if operation != "proxy" or with_region:
             try:
                 region_settings(proxy)
             except ValueError as error:
@@ -256,16 +262,8 @@ def initialize_existing(setup, installer, db_id, proxy, main, apk, state):
     return result
 
 
-def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, operation="initialize",
-              initial_failures=None, requested_total=None, retry_failed=False, mapping_path=None):
-    host = f"http://{main['vmos']['host_ip']}:{main['vmos']['port']}"
-    # 独立安装只使用本次任务的状态映射，不依赖其他主机的代理和账号记录。
-    mapping_path = (job / "device_mapping.json" if operation == "install"
-                    else mapping_path or ROOT / "数据" / "device_mapping.json")
-    by_id = {item["db_id"]: item for item in instances}
-    requested_total = len(devices) if requested_total is None else requested_total
-    initial_failures = list(initial_failures or [])
-    valid_devices = []
+def prepare_device_mapping(host, mapping_path, job, devices, instances):
+    valid_devices, failures = [], []
     with MAPPING_LOCK:
         mapping = read_json(mapping_path) if mapping_path.exists() else {"host": host, "devices": {}}
         if (not isinstance(mapping, dict) or not isinstance(mapping.get("devices"), dict)
@@ -280,19 +278,34 @@ def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, 
             db_id = device["db_id"]
             instance = unique_instance(instances, db_id, device["user_name"])
             if instance is None:
-                initial_failures.append({"name": device["user_name"],
-                                         "error": "实际云机名称或ID不唯一，已跳过且未写入"})
+                failures.append({"name": device["user_name"],
+                                 "error": "实际云机名称或ID不唯一，已跳过且未写入"})
                 continue
             valid_devices.append(device)
             record = mapping["devices"].setdefault(db_id, {"proxy_id": None, "account_email": None})
             record.update(name=device["user_name"], state=instance.get("state") or instance.get("status"), present=True)
         save_json(mapping_path, mapping)
-    devices = valid_devices
+    return valid_devices, failures
+
+
+def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, operation="initialize",
+              initial_failures=None, requested_total=None, retry_failed=False, mapping_path=None,
+              with_region=False):
+    host = f"http://{main['vmos']['host_ip']}:{main['vmos']['port']}"
+    # 独立安装只使用本次任务的状态映射，不依赖其他主机的代理和账号记录。
+    mapping_path = (job / "device_mapping.json" if operation == "install"
+                    else mapping_path or ROOT / "数据" / "device_mapping.json")
+    by_id = {item["db_id"]: item for item in instances}
+    requested_total = len(devices) if requested_total is None else requested_total
+    devices, mapping_failures = prepare_device_mapping(host, mapping_path, job, devices, instances)
+    initial_failures = list(initial_failures or []) + mapping_failures
     if bindings:
         save_json(job / "bindings.json", {device["user_name"]: bindings[device["user_name"]] for device in devices})
     workers = min(workers, len(devices))
     label = {"initialize": "完整初始化", "proxy": "代理设置", "configure": "代理及地区请求",
              "region": "地区设置", "install": "TikTok安装", "initialize_existing": "已有云机初始化"}[operation]
+    if with_region:
+        label = "代理及地区设置"
     summary = {"success": False, "operation": operation,
                "total": requested_total if requested_total is not None else len(devices),
                "workers": workers, "devices": [], "creation_failures": initial_failures,
@@ -325,6 +338,9 @@ def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, 
                   "tiktok_installed": False, "install_status": "not_started",
                   "report": str(attempt_dir / db_id / {"region": "system_status.json", "install": "install_status.json",
                       "initialize_existing": "initialization_status.json"}.get(operation, "proxy_status.json"))}
+        if with_region:
+            record.update(system_requested=True, system_requests_accepted=False,
+                          system_report=str(attempt_dir / db_id / "system_status.json"))
         publish(index, record)
         setup = ProxySetup(host, output_dir=attempt_dir / db_id, mapping_path=mapping_path)
         proxy_log = setup.log
@@ -350,7 +366,7 @@ def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, 
             if operation in ("initialize", "proxy", "configure"):
                 result = setup.run(db_id, proxy, main["proxy"], start_stopped=True,
                                    wait_time=120 if operation in ("initialize", "configure") else STARTUP_TIMEOUT,
-                                   sync_system=record["system_requested"], restore_state=False,
+                                   sync_system=record["system_requested"] and not with_region, restore_state=False,
                                    check_network=False, verify_system=operation not in ("initialize", "configure"))
             elif operation == "region":
                 configure_region(setup, db_id, proxy, original_state, result)
@@ -377,6 +393,15 @@ def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, 
                           proxy_configured=result.get("proxy_configured") is True,
                           proxy_attempted=result.get("proxy_attempted") is True,
                           rom_ready=result.get("rom_ready") is True)
+            if with_region and result.get("success") is True and record["proxy_configured"]:
+                region = {}
+                try:
+                    configure_region(setup, db_id, proxy, "running", region)
+                finally:
+                    record.update(system_attempted=region.get("system", {}).get("settings_attempted") is True,
+                                  system_requests_accepted=region.get("requests_accepted") is True)
+                if region.get("success") is not True:
+                    raise ValueError("代理配置已确认，地区设置请求未全部确认受理")
             if operation == "install" or (operation == "initialize" and record["rom_ready"]):
                 # 安装完成只根据实际包名确认。
                 if operation == "initialize" and result.get("success") is not True:
@@ -475,6 +500,8 @@ def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, 
         elif operation == "configure":
             print(f"{name}：代理及地区请求已提交（未核验）" if record["success"]
                   else f"{name}：代理及地区请求未完成", flush=True)
+        elif with_region and record["success"]:
+            print(f"{name}：代理配置已回查，地区设置请求已受理（地区未回查）", flush=True)
         else:
             print(f"{name}：{label}{'通过' if record['success'] else '未确认'}", flush=True)
         return record
@@ -548,7 +575,8 @@ def configure(devices, main, bindings, proxies, job, instances, apk, workers=1, 
 
 
 def create(config_path, configure_only=False, name=None, bindings_path=None, workers=1,
-           selected_names=None, create_only=False, operation="initialize", retry_failed=False, host=None):
+           selected_names=None, create_only=False, operation="initialize", retry_failed=False, host=None,
+           with_region=False, return_creation_summary=False):
     if type(workers) is not int or workers < 1:
         raise ValueError("并发数 --workers 必须为大于等于1的整数")
     if retry_failed and (not configure_only or create_only or operation != "initialize"):
@@ -626,7 +654,7 @@ def create(config_path, configure_only=False, name=None, bindings_path=None, wor
         bindings = runtime_bindings(names, bindings_path if bindings_path_supplied else None)
         main, bindings, proxies = load_resources(config, names, bindings_path, operation, main_path,
                                                  profile / "proxy_list.json" if profile else None,
-                                                 bindings_override=bindings)
+                                                 bindings_override=bindings, with_region=with_region)
     elif not create_only and operation != "install":
         main, bindings, proxies = load_resources(config, names, bindings_path, operation, main_path,
                                                  profile / "proxy_list.json" if profile else None)
@@ -666,7 +694,7 @@ def create(config_path, configure_only=False, name=None, bindings_path=None, wor
             selected.append({"user_name": target, "db_id": db_id})
         configure(selected, main, bindings, proxies, job, instances, apk, workers, operation,
                   initial_failures=identity_failures, requested_total=len(names), retry_failed=retry_failed,
-                  mapping_path=mapping_path)
+                  mapping_path=mapping_path, with_region=with_region)
         return 0
     requested = {name.casefold() for name in names}
     existing = sorted({name for instance in instances
@@ -704,6 +732,8 @@ def create(config_path, configure_only=False, name=None, bindings_path=None, wor
                    "devices": confirmed_created, "not_started": [item["name"] for item in initial_failures]}
         save_json(job / "batch_status.json", summary)
         (job / "failed_names.txt").write_text("\n".join(summary["failed_names"]), encoding="utf-8")
+        if return_creation_summary:
+            return summary
         if not summary["success"]:
             raise ValueError(f"创建部分完成：{summary['success_count']}/{len(names)} 台确认，失败 {summary['failed_count']} 台；查看 {job}，勿重发未确认创建")
         print(f"仅创建全部确认：{len(names)}/{len(names)} 成功。结果目录：{job}")
@@ -744,7 +774,7 @@ def create(config_path, configure_only=False, name=None, bindings_path=None, wor
 
 
 def _main(argv=None, operation="initialize", create_only=False):
-    descriptions = {"initialize": __doc__, "proxy": "仅设置代理及中转并回查配置，支持按名称选择一台或多台。",
+    descriptions = {"initialize": __doc__, "proxy": "设置代理及中转并回查配置，可同时设置地区。",
                     "configure": "启动云机后仅提交代理及地区请求，不检测、不安装TikTok，完成后恢复原运行状态。",
                     "region": "停机目标自动启动，提交国家、时区、语言及已配置GPS请求后恢复原状态；不回查地区、不重启。",
                     "install": "仅安装TikTok并核验包名，支持按名称选择一台或多台。",
@@ -755,6 +785,8 @@ def _main(argv=None, operation="initialize", create_only=False):
                         help="可选创建 JSON 路径；带--host时默认读取该主机清单，否则读取原清单")
     parser.add_argument("--host", help="完整主机IP，例如192.168.110.140；使用该主机独立配置、清单、映射和日志")
     parser.add_argument("--bindings", type=Path, help="可选的云机名称→代理组对应表")
+    if operation == "proxy":
+        parser.add_argument("--with-region", action="store_true", help="本台代理配置确认后立即提交地区设置")
     if operation == "initialize" and not create_only:
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument("--configure-only", action="store_true", help="给本批已有云机补代理、中转、地区和TikTok安装，不创建")
@@ -772,7 +804,8 @@ def _main(argv=None, operation="initialize", create_only=False):
                       getattr(args, "configure_only", operation != "initialize"), args.name,
                       args.bindings.resolve() if args.bindings else None, args.workers,
                       args.names, create_only or getattr(args, "create_only", False), operation,
-                      getattr(args, "retry_failed", False), host=args.host)
+                      getattr(args, "retry_failed", False), host=args.host,
+                      with_region=getattr(args, "with_region", False))
     except Exception as error:
         print(f"任务未完成：{error}", file=sys.stderr)
         return 1

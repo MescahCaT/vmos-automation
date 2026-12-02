@@ -240,7 +240,7 @@ def enabled_entries(path, key):
     return [item for item in entries if item.get("enabled", True) is True]
 
 
-def update_mapping(path, instances, host, timestamp):
+def build_mapping(path, instances, host, timestamp):
     """以db_id为键；保留已有代理/账号绑定和已消失实例的记录。"""
     existing = read_json(path) if path.exists() else {}
     if not isinstance(existing, dict) or existing.get("host", host) != host:
@@ -264,8 +264,13 @@ def update_mapping(path, instances, host, timestamp):
                       "ports": {key: item[key] for key in (
                           "adb", "http_api_port", "tcp_api_port", "tcp_port", "tcp_audio_port", "tcp_control_port"
                       ) if key in item}})
-    save_json(path, {"host": host, "timestamp": timestamp, "devices": devices})
-    return {"current_count": len(instances), "total_record_count": len(devices)}
+    return {"host": host, "timestamp": timestamp, "devices": devices}
+
+
+def update_mapping(path, instances, host, timestamp):
+    mapping = build_mapping(path, instances, host, timestamp)
+    save_json(path, mapping)
+    return {"current_count": len(instances), "total_record_count": len(mapping["devices"])}
 
 
 def inspect_environment(config, root, vmos_only=False):

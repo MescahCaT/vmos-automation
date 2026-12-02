@@ -1,6 +1,42 @@
 # 阶段7：素材上传与内容发布
 
-更新时间：2026-11-24。阶段7.1“素材上传”已实现；TikTok 编辑、草稿及正式发布尚未实现。本工具只上传本地素材，不执行媒体扫描或发布。
+## 批量清空相册
+
+```powershell
+python -X utf8 .\清空相册.py --host 192.168.110.140 --devices "D:\资料\云机列表.txt" --workers 2
+```
+
+清单每行一个实时云机名。程序会清空这些云机的 `/sdcard/Download/`、`/sdcard/DCIM/`、`/sdcard/Pictures/`，回查文件和相册索引。遇到停机云机时临时启动，处理后恢复停机。`--workers` 默认 1。
+
+## 图片发布任务
+
+```powershell
+python -X utf8 .\发布任务.py --host 192.168.110.140 --pool "D:\素材\待发布" --devices "D:\资料\云机列表.txt" --workers 1 --count 1
+```
+
+设备清单每行一个已开机的实时云机名。素材池只取首层的 PNG、JPG、JPEG。`--workers` 是同时处理的云机数，`--count` 是每台的图片作品数，默认都为 1。每台先清空 `/sdcard/Download/`、`/sdcard/DCIM/`、`/sdcard/Pictures/`，确认相册清空后上传并核验整批，再逐张通过 TikTok 选图。
+
+命令默认停在首张的发布页。加 `--publish` 执行整批提交，每张确认发布后才归档本地源文件。若已提交但未确认结果，先在 TikTok 里核对。程序用同一个 `--db` 保存提交记录，避免同一云机重复提交同一素材。
+
+发布进度和失败记录与 Agent 监控共用数据库。`watch` 可在另一窗口提前启动。TikTok 网页探测与 App 分开记录，网页探测失败时仍继续检查 App 页面。
+
+## 发布预检
+
+在项目根目录运行，设备清单每行一个该主机上的实时云机名：
+
+```powershell
+python -X utf8 .\发布任务.py --preflight --host 192.168.110.140 --devices "D:\资料\云机列表.txt" --workers 1
+```
+
+只检查已开机的云机。预检依次核对 Android 就绪、TikTok 首页、云机内对 TikTok 网页的连通性，以及云机素材目录中的文件数量。网页探测与 TikTok 应用内的网络请求是两项不同的检查。默认每台至少要有 1 个素材，可用 `--count` 指定数量下限，用 `--destination` 指定云机素材目录。预检发现未登录、权限弹窗或其他异常时记录原因，由人工确认。
+
+如需边运行边看异常，可提前在另一窗口启动监控：
+
+```powershell
+python -X utf8 .\阶段9-脚本开发与集成\agent_bridge.py watch --idle-timeout 120
+```
+
+预检会独立登记任务进度。也可运行监控的 `watch --once` 后用 `events` 查看已记录的失败；若指定 `--db`，预检和监控应使用同一个路径。预检可启动 TikTok，但不会上传素材、修改相册或点击发布。
 
 ## 支持规则
 
