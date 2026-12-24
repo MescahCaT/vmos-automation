@@ -9,13 +9,15 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "阶段7-素材上传与内容发布"))
 from device_pipeline import STEPS, run
 
-POOL_STEPS = {"上传素材", "发布"}
+POOL_STEPS = {"上传素材"}
 PROXY_STEPS = {"初始化", "设置代理", "设置地区"}
 
 
 def validate(parser, args):
     if args.workers < 1 or args.count < 1:
         parser.error("--workers 和 --count 必须为正整数")
+    if args.max_retries < 0:
+        parser.error("--max-retries 不能为负数")
     if not args.names:
         parser.error("云机名单中没有有效名称")
     if any(not re.fullmatch(r"[A-Za-z0-9_.-]{3,}", name) for name in args.names):
@@ -29,19 +31,18 @@ def validate(parser, args):
     if args.bindings is not None and (not PROXY_STEPS.intersection(args.steps) or not args.bindings.is_file()):
         parser.error("--bindings 须指向现有代理绑定表，供初始化、设置代理或地区使用")
     if POOL_STEPS.intersection(args.steps) and (args.pool is None or not args.pool.is_dir()):
-        parser.error("上传素材或发布需要用 --pool 指定现有素材目录")
-    if "发布作品" in args.steps:
-        before = args.steps[:args.steps.index("发布作品")]
-        if args.steps.count("发布作品") != 1 or args.steps.count("上传素材") != 1 or "上传素材" not in before:
-            parser.error("发布作品需要同批先执行一次上传素材，两步各执行一次")
-        if "清空相册" in before[before.index("上传素材") + 1:] or "发布" in args.steps:
-            parser.error("上传素材与发布作品之间不能清空相册，发布作品不能与旧的发布步骤混用")
+        parser.error("上传素材需要用 --pool 指定现有素材目录")
+    publishing = {"发布", "发布作品"}.intersection(args.steps)
+    if publishing and (sum(args.steps.count(step) for step in publishing) != 1 or args.count != 1):
+        parser.error("同批只允许一个发布步骤，每台只发布1条")
     if args.publish and not {"发布", "发布作品"}.intersection(args.steps):
         parser.error("--publish 需要与发布或发布作品一起使用")
-    if args.caption is not None and not {"发布", "发布作品"}.intersection(args.steps):
-        parser.error("--caption 需要与发布或发布作品一起使用")
-    if args.preview and "发布作品" not in args.steps:
-        parser.error("--preview 仅用于发布作品")
+    if (args.caption is not None or args.caption_file is not None) and not publishing:
+        parser.error("文案参数需要与发布或发布作品一起使用")
+    if args.preview and not publishing:
+        parser.error("--preview 仅用于发布或发布作品")
+    if args.verify_public and (not publishing or args.preview):
+        parser.error("--verify-public 仅用于正式发布")
 
 
 def main(argv=None):
@@ -52,14 +53,19 @@ def main(argv=None):
     targets.add_argument("--names", nargs="+", help="本批云机名，空格分隔")
     targets.add_argument("--devices", type=Path, help="UTF-8 名单文件，每行一个云机名")
     parser.add_argument("--workers", type=int, default=1, help="同时执行整套步骤的云机数，默认 1")
+    parser.add_argument("--retry-failed", action="store_true", help="失败时重新执行当前步骤，不重复已完成步骤")
+    parser.add_argument("--max-retries", type=int, default=2, help="每台云机最多额外执行次数，默认 2；需开启 --retry-failed")
     parser.add_argument("--config", type=Path, help="创建清单 JSON，默认用主机配置里的清单")
     parser.add_argument("--bindings", type=Path, help="可选的云机名与代理组绑定表")
-    parser.add_argument("--pool", type=Path, help="上传素材或发布使用的素材目录")
+    parser.add_argument("--pool", type=Path, help="上传素材使用的素材目录")
     parser.add_argument("--count", type=int, default=1, help="上传或发布时每台使用的素材数量，默认 1")
-    parser.add_argument("--caption", help="每条作品使用的文案，含空格或 # 时请加引号")
+    captions = parser.add_mutually_exclusive_group()
+    captions.add_argument("--caption", help="每条作品使用的文案")
+    captions.add_argument("--caption-file", type=Path, help="UTF-8 文案文本文件路径")
     submission = parser.add_mutually_exclusive_group()
-    submission.add_argument("--publish", action="store_true", help="让旧的发布步骤提交作品")
-    submission.add_argument("--preview", action="store_true", help="让发布作品停在首张图片的发布页")
+    parser.add_argument("--verify-public", action="store_true", help="通过独立浏览器确认作品公开可见")
+    submission.add_argument("--publish", action="store_true", help="提交作品（发布步骤默认提交）")
+    submission.add_argument("--preview", action="store_true", help="仅到发布页，不提交作品")
     args = parser.parse_args(argv)
     try:
         if args.devices is not None:

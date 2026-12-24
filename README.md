@@ -73,7 +73,7 @@
 ### 安装依赖
 
 ```bash
-python -m pip install requests
+python -m pip install requests Pillow
 ```
 
 ### 配置文件

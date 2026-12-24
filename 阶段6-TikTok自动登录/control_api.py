@@ -45,7 +45,7 @@ class ControlAPI:
                 except ET.ParseError:
                     pass
             raise ValueError("页面节点XML无效") from None
-        return poll_readback(read, lambda message: None, "页面节点查询", timeout=20, interval=1)
+        return poll_readback(read, lambda message: None, "页面节点查询", timeout=75, interval=1)
 
     def click(self, node):
         bounds = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))

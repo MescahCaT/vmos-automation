@@ -50,6 +50,26 @@ def require_album(ui, expected):
     wait_for(inspect, "相册索引回查")
 
 
+def scan_uploaded_photos(ui):
+    files = remote_files(ui.session, ui.base, DESTINATION)
+    if files is None:
+        raise ValueError("云机素材目录读取失败，无法补建相册索引")
+    paths, mime_types = [], []
+    for item in files:
+        name = item["name"]
+        if (item.get("is_file") is not True or type(item.get("size")) is not int or item["size"] <= 0
+                or name.startswith(".") or any(char in name for char in "/\\\r\n\0")
+                or not name.lower().endswith(tuple(PHOTO_EXTENSIONS))
+                or item.get("absolute_path") != DESTINATION + name):
+            continue
+        paths.append(DESTINATION + name)
+        mime_types.append("image/png" if name.lower().endswith(".png") else "image/jpeg")
+    if not paths:
+        raise ValueError(f"云机相册索引为空，素材目录 {DESTINATION} 未找到可发布图片")
+    ui.call("file/media_scan", {"paths": paths, "mime_types": mime_types})
+    return paths
+
+
 def clear_album(ui):
     # 固定目录，不接收用户提供的删除路径。
     directories = " ".join(f"/sdcard/{name}" for name in ALBUM_DIRS)
