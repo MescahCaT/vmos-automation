@@ -408,7 +408,8 @@ def copy_failed_instance(job, result):
         return
     source = job / "instances" / result["db_id"]
     if source.is_dir():
-        shutil.copytree(source, job / "失败合集" / failure_directory(job, result) / source.name)
+        shutil.copytree(source, job / "失败合集" / failure_directory(job, result) / source.name,
+                        dirs_exist_ok=True)
 
 
 def run(args):
@@ -434,9 +435,18 @@ def run(args):
     def save_summary():
         failed = [name for name in args.names if name in results and not results[name]["success"]]
         pending = [name for name in args.names if name not in results]
-        summary = {"steps": args.steps, "success": not (failed or pending),
-                  "failed_names": failed, "pending_names": pending,
-                  "devices": [results[name] for name in args.names if name in results]}
+
+        def make_summary(selected, pending_names=()):
+            devices = [results[name] for name in selected if name in results]
+            failed_names = [item["name"] for item in devices if not item["success"]]
+            pending_names = list(pending_names)
+            return {"steps": args.steps, "success": not (failed_names or pending_names),
+                    "success_count": sum(item["success"] is True for item in devices),
+                    "failed_count": len(failed_names), "pending_count": len(pending_names),
+                    "failed_names": failed_names, "pending_names": pending_names,
+                    "devices": devices}
+
+        summary = make_summary(args.names, pending)
         for name in failed:
             if name not in collected:
                 try:
@@ -445,12 +455,21 @@ def run(args):
                     collection_errors[name] = error_message(error)
                 collected.add(name)
         if failed:
-            failure_summary = {**summary, "success": False, "pending_names": [],
-                               "devices": [results[name] for name in failed]}
+            failure_summary = make_summary(failed)
             try:
                 save_json(batch.job / "失败合集" / "batch_status.json", failure_summary)
             except OSError as error:
                 collection_errors["batch_status"] = error_message(error)
+            categories = {}
+            for name in failed:
+                category = failure_directory(batch.job, results[name])
+                categories.setdefault(category, []).append(name)
+            for category, category_names in categories.items():
+                try:
+                    save_json(batch.job / "失败合集" / category / "batch_status.json",
+                              make_summary(category_names))
+                except OSError as error:
+                    collection_errors[f"{category}/batch_status.json"] = error_message(error)
         if collection_errors:
             summary["failure_collection_errors"] = collection_errors
         save_json(batch.job / "batch_status.json", summary)

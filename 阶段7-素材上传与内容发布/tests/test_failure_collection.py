@@ -148,12 +148,12 @@ class FailureCollectionTests(unittest.TestCase):
         def finish(_batch, name, _target):
             report = reports[name]
             instance = batch.job / "instances" / report["db_id"]
-            (instance / "01-发布" / "nested").mkdir(parents=True)
+            (instance / "01-发布" / "nested").mkdir(parents=True, exist_ok=True)
             (instance / "01-发布" / "failure.png").write_bytes(b"original-png")
             (instance / "01-发布" / "nested" / "app_confirmation.xml").write_bytes(b"<original />")
             if failures and name in failures:
                 (instance / "01-发布" / "failure.json").write_text(json.dumps(failures[name]), encoding="utf-8")
-            (instance / "restore-failure").mkdir()
+            (instance / "restore-failure").mkdir(exist_ok=True)
             (instance / "restore-failure" / "failure.json").write_text('{"restore": true}', encoding="utf-8")
             (instance / "status.json").write_text(json.dumps(report), encoding="utf-8")
             return report
@@ -180,7 +180,8 @@ class FailureCollectionTests(unittest.TestCase):
             job = Path(temp)
             collection = job / "失败合集"
             leaf = collection / "其他发布失败"
-            self.assertEqual([path.name for path in leaf.iterdir()], ["EDGE2"])
+            self.assertEqual(sorted(path.name for path in leaf.iterdir()),
+                             ["EDGE2", "batch_status.json"])
             source, copied = job / "instances" / "EDGE2", leaf / "EDGE2"
             expected = {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()}
             actual = {path.relative_to(copied): path.read_bytes() for path in copied.rglob("*") if path.is_file()}
@@ -191,7 +192,11 @@ class FailureCollectionTests(unittest.TestCase):
             self.assertEqual(summary["devices"], [reports["bad"]])
             self.assertEqual(summary["failed_names"], ["bad"])
             self.assertEqual(summary["pending_names"], [])
-            self.assertFalse((leaf / "batch_status.json").exists())
+            category = json.loads((leaf / "batch_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(category, summary)
+            self.assertEqual(category["success_count"], 0)
+            self.assertEqual(category["failed_count"], 1)
+            self.assertEqual(category["pending_count"], 0)
 
     def test_success_only_batch_does_not_create_failure_collection(self):
         reports = {"good": {"name": "good", "db_id": "EDGE1", "success": True}}
@@ -216,10 +221,17 @@ class FailureCollectionTests(unittest.TestCase):
             root = Path(temp) / "失败合集"
             all_failed = json.loads((root / "batch_status.json").read_text(encoding="utf-8"))
             self.assertEqual(all_failed["devices"], [reports[name] for name in groups.values()])
+            self.assertEqual((all_failed["success_count"], all_failed["failed_count"],
+                              all_failed["pending_count"]), (0, 4, 0))
             for category, name in groups.items():
                 group = root / category
-                self.assertFalse((group / "batch_status.json").exists())
-                self.assertEqual([path.name for path in group.iterdir()], [reports[name]["db_id"]])
+                category_summary = json.loads((group / "batch_status.json").read_text(encoding="utf-8"))
+                self.assertEqual(category_summary["devices"], [reports[name]])
+                self.assertEqual(category_summary["failed_names"], [name])
+                self.assertEqual((category_summary["success_count"], category_summary["failed_count"],
+                                  category_summary["pending_count"]), (0, 1, 0))
+                self.assertEqual(sorted(path.name for path in group.iterdir()),
+                                 [reports[name]["db_id"], "batch_status.json"])
                 source = Path(temp) / "instances" / reports[name]["db_id"]
                 copied = group / reports[name]["db_id"]
                 self.assertEqual({path.relative_to(copied): path.read_bytes() for path in copied.rglob("*") if path.is_file()},
@@ -254,8 +266,34 @@ class FailureCollectionTests(unittest.TestCase):
                 source = Path(temp) / "instances" / report["db_id"]
                 self.assertEqual({path.relative_to(copied): path.read_bytes() for path in copied.rglob("*") if path.is_file()},
                                  {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()})
-                self.assertFalse((group / "batch_status.json").exists())
+                category_summary = json.loads((group / "batch_status.json").read_text(encoding="utf-8"))
+                self.assertEqual(category_summary["devices"], [report])
+                self.assertEqual(category_summary["failed_names"], [name])
+                self.assertEqual(category_summary["failed_count"], 1)
             self.assertFalse((root / "任务执行失败").exists())
+
+    def test_same_category_summary_isolated_and_overwritten_on_repeated_run(self):
+        reports = {
+            "first": {"name": "first", "db_id": "EDGE1", "success": False, "error": "准备失败",
+                      "steps": [{"step": "准备及开机", "success": False}]},
+            "second": {"name": "second", "db_id": "EDGE2", "success": False, "error": "准备失败",
+                       "steps": [{"step": "准备及开机", "success": False}]},
+        }
+        with tempfile.TemporaryDirectory() as temp:
+            self.assertEqual(self.run_batch(temp, reports), 1)
+            category_path = Path(temp) / "失败合集" / "启动准备失败" / "batch_status.json"
+            first_summary = json.loads(category_path.read_text(encoding="utf-8"))
+            self.assertEqual(first_summary["devices"], list(reports.values()))
+            self.assertEqual(first_summary["failed_names"], list(reports))
+            self.assertEqual((first_summary["success_count"], first_summary["failed_count"],
+                              first_summary["pending_count"]), (0, 2, 0))
+
+            reports["first"]["error"] = "再次准备失败"
+            self.assertEqual(self.run_batch(temp, reports), 1)
+            repeated = json.loads(category_path.read_text(encoding="utf-8"))
+            self.assertEqual(repeated["devices"], list(reports.values()))
+            self.assertEqual(repeated["devices"][0]["error"], "再次准备失败")
+            self.assertEqual(len(list((category_path.parent / "EDGE1").glob("status.json"))), 1)
 
     def test_preflight_failure_writes_only_failed_summary_without_fake_instance(self):
         reports = {"bad": {"name": "bad", "db_id": "EDGE1", "success": False}}
@@ -268,7 +306,8 @@ class FailureCollectionTests(unittest.TestCase):
             self.assertEqual(copied["devices"], original["devices"])
             self.assertEqual(copied["failed_names"], ["bad"])
             self.assertFalse((job / "失败合集" / "instances").exists())
-            self.assertFalse((job / "失败合集" / "预检失败").exists())
+            category = json.loads((job / "失败合集" / "预检失败" / "batch_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(category, copied)
 
     def test_creation_failure_without_instance_is_in_collection_summary(self):
         reports = {"bad": {"name": "bad", "success": False, "error": "创建失败"}}
@@ -277,7 +316,8 @@ class FailureCollectionTests(unittest.TestCase):
             summary = json.loads((Path(temp) / "失败合集" / "batch_status.json").read_text(encoding="utf-8"))
             self.assertEqual(summary["devices"], [{"name": "bad", "error": "创建失败", "success": False, "stage": "创建"}])
             self.assertFalse((Path(temp) / "失败合集" / "instances").exists())
-            self.assertFalse((Path(temp) / "失败合集" / "创建失败").exists())
+            category = json.loads((Path(temp) / "失败合集" / "创建失败" / "batch_status.json").read_text(encoding="utf-8"))
+            self.assertEqual(category, summary)
 
     def test_copy_error_is_reported_without_changing_original_failure(self):
         reports = {"bad": {"name": "bad", "db_id": "EDGE1", "success": False, "error": "原始发布失败"}}

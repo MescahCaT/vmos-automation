@@ -221,7 +221,9 @@ class PipelineRetryTests(unittest.TestCase):
                     self.assertEqual({path.relative_to(copied): path.read_bytes() for path in copied.rglob("*") if path.is_file()},
                                      {path.relative_to(source): path.read_bytes() for path in source.rglob("*") if path.is_file()})
                     self.assertEqual(len(list(copied.glob("attempt-*/01-设置地区/failure.png"))), 2)
-                    self.assertFalse((copied.parent / "batch_status.json").exists())
+                    category = json.loads((copied.parent / "batch_status.json").read_text(encoding="utf-8"))
+                    self.assertEqual(category["failed_names"], ["device"])
+                    self.assertEqual(category["devices"], [report])
 
     def test_cli_retry_defaults_and_invalid_values(self):
         cli = importlib.import_module("批量任务")
